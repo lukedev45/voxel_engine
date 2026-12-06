@@ -4,7 +4,7 @@
 #include <iostream>
 #include <glm/gtc/type_ptr.hpp>
 
-static std::string readFile(const char* path) {
+static std::string readFile(const std::string& path) {
     std::ifstream file(path);
     if (!file.is_open()){
         std::cerr << "ERROR: Could not open shader file: " << path << '\n';
@@ -32,7 +32,7 @@ static unsigned int compileShader(const char* src, GLenum type) {
     return shader;
 }
 
-Shader::Shader(const char* vertexPath, const char* fragmentPath){
+Shader::Shader(const std::string& vertexPath, const std::string& fragmentPath){
     std::string vCode = readFile(vertexPath);
     std::string fCode = readFile(fragmentPath);
 

@@ -7,8 +7,11 @@
 #include "Camera.h"
 #include "World.h"
 #include "TextureLoader.h"
+#include "Assets.h"
+#include <algorithm>
 
-Camera camera(glm::vec3(0.0f, 20.0f, 0.0f));
+// Start above the highest terrain so the camera never spawns inside a hill
+Camera camera(glm::vec3(0.0f, 40.0f, 0.0f));
 float lastX = 960.0f, lastY = 540.0f;
 bool firstMouse = true;
 bool leftMousePressed = false;
@@ -19,12 +22,12 @@ constexpr uint8_t BLOCK_TYPES[] = {1, 2, 3};
 constexpr int NUM_BLOCK_TYPES = 3;
 int selectedSlot = 2; // default to grass
 
-void scrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
+void scrollCallback(GLFWwindow*, double, double yoffset) {
     selectedSlot -= (int)yoffset;
     selectedSlot = ((selectedSlot % NUM_BLOCK_TYPES) + NUM_BLOCK_TYPES) % NUM_BLOCK_TYPES;
 }
 
-void mouseCallback(GLFWwindow* window, double xpos, double ypos) {
+void mouseCallback(GLFWwindow*, double xpos, double ypos) {
     if (firstMouse) {
         lastX = xpos;
         lastY = ypos;
@@ -46,9 +49,9 @@ int main() {
 
     World world;
 
-    Shader shader("assets/shaders/cube.vert", "assets/shaders/cube.frag");
+    Shader shader(assetPath("shaders/cube.vert"), assetPath("shaders/cube.frag"));
 
-    unsigned int atlasTexture = TextureLoader::loadTexture("assets/textures/atlas.png");
+    unsigned int atlasTexture = TextureLoader::loadTexture(assetPath("textures/atlas.png"));
     shader.use();
     shader.setInt("texAtlas", 0);
 
@@ -60,7 +63,9 @@ int main() {
     glFrontFace(GL_CCW);
 
     // Sky setup — fullscreen quad rendered at the far plane
-    Shader skyShader("assets/shaders/sky.vert", "assets/shaders/sky.frag");
+    Shader skyShader(assetPath("shaders/sky.vert"), assetPath("shaders/sky.frag"));
+    // Horizon colour from sky.frag, shown if the sky ever fails to draw
+    glClearColor(0.65f, 0.80f, 0.95f, 1.0f);
     float skyQuad[] = {
         -1.0f, -1.0f,
          1.0f, -1.0f,
@@ -80,7 +85,7 @@ int main() {
     glBindVertexArray(0);
 
     // Block highlight — wireframe cube drawn on the targeted block
-    Shader highlightShader("assets/shaders/highlight.vert", "assets/shaders/highlight.frag");
+    Shader highlightShader(assetPath("shaders/highlight.vert"), assetPath("shaders/highlight.frag"));
     // 12 edges of a unit cube, slightly expanded to avoid z-fighting
     float e = 0.002f; // expansion offset
     float highlightVerts[] = {
@@ -111,7 +116,7 @@ int main() {
     glBindVertexArray(0);
 
     // HUD shader (crosshair + hotbar)
-    Shader hudShader("assets/shaders/crosshair.vert", "assets/shaders/crosshair.frag");
+    Shader hudShader(assetPath("shaders/crosshair.vert"), assetPath("shaders/crosshair.frag"));
 
     // Crosshair — two small lines in NDC space
     float crosshairSize = 0.02f;
@@ -147,11 +152,20 @@ int main() {
     glEnableVertexAttribArray(0);
     glBindVertexArray(0);
 
-    float lastFrame = 0.0f;
+    // Start the clock now, so loading time above doesn't count as the first frame's movement
+    double lastFrame = glfwGetTime();
 
     while (!window.shouldClose()) {
-        float currentFrame = glfwGetTime();
-        float deltaTime = currentFrame - lastFrame;
+        // Nothing to draw into while minimised, and the aspect ratio would be undefined
+        if (window.isMinimized()) {
+            glfwWaitEvents();
+            lastFrame = glfwGetTime();
+            continue;
+        }
+
+        double currentFrame = glfwGetTime();
+        // Clamp so a long stall (window drag, breakpoint) can't teleport the camera
+        float deltaTime = (float)std::min(currentFrame - lastFrame, 0.1);
         lastFrame = currentFrame;
 
         if (window.isKeyPressed(GLFW_KEY_ESCAPE))
@@ -174,22 +188,27 @@ int main() {
         bool leftDown = glfwGetMouseButton(window.handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
         bool rightDown = glfwGetMouseButton(window.handle, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
 
-        if (leftDown && !leftMousePressed) {
-            RaycastHit hit = world.raycast(camera.position, camera.getForward());
-            if (hit.hit)
-                world.setVoxel(hit.blockPos.x, hit.blockPos.y, hit.blockPos.z, 0);
+        // One raycast per frame, shared by break, place and the highlight
+        RaycastHit hit = world.raycast(camera.position, camera.getForward());
+        bool edited = false;
+
+        if (leftDown && !leftMousePressed && hit.hit) {
+            world.setVoxel(hit.blockPos.x, hit.blockPos.y, hit.blockPos.z, 0);
+            edited = true;
         }
-        if (rightDown && !rightMousePressed) {
-            RaycastHit hit = world.raycast(camera.position, camera.getForward());
-            if (hit.hit) {
-                glm::ivec3 placePos = hit.blockPos + hit.normal;
-                // Don't place a block where the player is standing
-                glm::ivec3 playerBlock((int)floor(camera.position.x), (int)floor(camera.position.y), (int)floor(camera.position.z));
-                glm::ivec3 playerHead = playerBlock + glm::ivec3(0, 1, 0);
-                if (placePos != playerBlock && placePos != playerHead)
-                    world.setVoxel(placePos.x, placePos.y, placePos.z, BLOCK_TYPES[selectedSlot]);
+        // A zero normal means the camera is inside the block, so there's no face to place against
+        if (rightDown && !rightMousePressed && hit.hit && hit.normal != glm::ivec3(0)) {
+            glm::ivec3 placePos = hit.blockPos + hit.normal;
+            // Don't place a block where the player is standing
+            glm::ivec3 playerBlock((int)floor(camera.position.x), (int)floor(camera.position.y), (int)floor(camera.position.z));
+            glm::ivec3 playerHead = playerBlock + glm::ivec3(0, 1, 0);
+            if (placePos != playerBlock && placePos != playerHead) {
+                world.setVoxel(placePos.x, placePos.y, placePos.z, BLOCK_TYPES[selectedSlot]);
+                edited = true;
             }
         }
+        if (edited)
+            hit = world.raycast(camera.position, camera.getForward());
         leftMousePressed = leftDown;
         rightMousePressed = rightDown;
 
@@ -205,8 +224,10 @@ int main() {
             500.0f
         );
 
-        // Draw sky first (depth write off so world renders on top)
-        glDepthMask(GL_FALSE);
+        // Draw sky first, with depth testing off: sky.vert puts it exactly on the far
+        // plane (depth 1.0), which the default GL_LESS test against the cleared depth
+        // buffer (also 1.0) would reject. Nothing needs depth here since it's drawn first.
+        glDisable(GL_DEPTH_TEST);
         skyShader.use();
         glm::mat4 invViewProj = glm::inverse(projection * view);
         skyShader.setMat4("invViewProj", invViewProj);
@@ -214,7 +235,7 @@ int main() {
         glBindVertexArray(skyVAO);
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glBindVertexArray(0);
-        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
 
         // Draw world
         glActiveTexture(GL_TEXTURE0);
@@ -223,12 +244,11 @@ int main() {
         world.render(shader, view, projection);
 
         // Draw block highlight wireframe
-        RaycastHit highlightHit = world.raycast(camera.position, camera.getForward());
-        if (highlightHit.hit) {
+        if (hit.hit) {
             glDisable(GL_CULL_FACE);
             highlightShader.use();
             glm::mat4 highlightModel = glm::translate(glm::mat4(1.0f),
-                glm::vec3(highlightHit.blockPos));
+                glm::vec3(hit.blockPos));
             highlightShader.setMat4("model", highlightModel);
             highlightShader.setMat4("view", view);
             highlightShader.setMat4("projection", projection);

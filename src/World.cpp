@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cmath>
 
-static const glm::ivec3 NEIGHBOR_OFFSETS[4] = {
-    {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}
+// All 8 horizontal neighbours. Meshing a section samples one block past its edges
+// (faces and ambient occlusion), which reaches into the diagonal columns too.
+static const glm::ivec2 COLUMN_NEIGHBORS[8] = {
+    {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+    {1, 1}, {1, -1}, {-1, 1}, {-1, -1},
 };
 
 World::World() {
@@ -13,56 +16,84 @@ World::World() {
     noise.SetSeed(1337);
 }
 
-World::~World() {
-    for (auto& [pos, entry] : chunks)
-        delete entry.chunk;
-    chunks.clear();
-}
-
-glm::ivec3 World::worldToChunkPos(const glm::vec3& worldPos) const {
-    return glm::ivec3(
-        (int)floor(worldPos.x / CHUNK_SIZE),
-        0,
-        (int)floor(worldPos.z / CHUNK_SIZE)
+glm::ivec2 World::worldToColumn(const glm::vec3& worldPos) const {
+    return glm::ivec2(
+        (int)std::floor(worldPos.x / CHUNK_SIZE),
+        (int)std::floor(worldPos.z / CHUNK_SIZE)
     );
 }
 
-void World::update(const glm::vec3& cameraPos) {
-    glm::ivec3 cameraChunk = worldToChunkPos(cameraPos);
+bool World::isColumnLoaded(glm::ivec2 column) const {
+    // Columns load whole, so the bottom section stands in for the column
+    return chunks.find(glm::ivec3(column.x, 0, column.y)) != chunks.end();
+}
 
-    // First call: synchronously load a small area so the first frame isn't empty
-    if (lastCameraChunk.x == INT_MAX) {
-        lastCameraChunk = cameraChunk;
+void World::update(const glm::vec3& cameraPos) {
+    glm::ivec2 cameraColumn = worldToColumn(cameraPos);
+
+    // First call: synchronously load a small area so the first frame isn't empty.
+    // One extra ring of terrain lets every column inside INITIAL_RADIUS mesh straight away.
+    if (!initialized) {
+        initialized = true;
+        lastCameraColumn = cameraColumn;
 
         constexpr int INITIAL_RADIUS = 4;
-        for (int x = -INITIAL_RADIUS; x <= INITIAL_RADIUS; x++) {
-            for (int z = -INITIAL_RADIUS; z <= INITIAL_RADIUS; z++) {
-                glm::ivec3 pos(cameraChunk.x + x, 0, cameraChunk.z + z);
-                Chunk* chunk = new Chunk(pos);
-                chunk->fillTerrain(noise);
-                chunks[pos] = ChunkEntry{ chunk, ChunkState::TerrainReady };
-            }
-        }
-        for (auto& [pos, entry] : chunks) {
-            entry.chunk->buildMesh(this);
-            entry.state = ChunkState::MeshReady;
-        }
+        for (int x = -INITIAL_RADIUS - 1; x <= INITIAL_RADIUS + 1; x++)
+            for (int z = -INITIAL_RADIUS - 1; z <= INITIAL_RADIUS + 1; z++)
+                loadColumn(cameraColumn + glm::ivec2(x, z));
 
-        rebuildLoadQueue(cameraChunk);
+        for (int x = -INITIAL_RADIUS; x <= INITIAL_RADIUS; x++)
+            for (int z = -INITIAL_RADIUS; z <= INITIAL_RADIUS; z++)
+                tryMeshColumn(cameraColumn + glm::ivec2(x, z));
+
+        rebuildLoadQueue(cameraColumn);
         return;
     }
 
-    if (cameraChunk != lastCameraChunk) {
-        lastCameraChunk = cameraChunk;
-        rebuildLoadQueue(cameraChunk);
+    if (cameraColumn != lastCameraColumn) {
+        lastCameraColumn = cameraColumn;
+        rebuildLoadQueue(cameraColumn);
+        unloadDistantColumns(cameraColumn);
     }
 
     processLoadQueue();
-    processMeshRebuilds();
-    unloadDistantChunks(cameraChunk);
 }
 
-void World::rebuildLoadQueue(const glm::ivec3& cameraChunk) {
+void World::loadColumn(glm::ivec2 column) {
+    for (int sy = 0; sy < WORLD_HEIGHT_SECTIONS; sy++) {
+        glm::ivec3 pos(column.x, sy, column.y);
+        auto chunk = std::make_unique<Chunk>(pos);
+
+        auto saved = editedChunks.find(pos);
+        if (saved != editedChunks.end()) {
+            chunk->loadVoxels(saved->second);
+            chunk->modified = true;
+            editedChunks.erase(saved);
+        } else {
+            chunk->fillTerrain(noise);
+        }
+
+        chunks[pos] = ChunkEntry{ std::move(chunk), ChunkState::TerrainReady };
+    }
+}
+
+// Mesh a column's sections once it and all 8 neighbouring columns are loaded, so faces
+// and AO along its edges are computed against real terrain instead of air.
+void World::tryMeshColumn(glm::ivec2 column) {
+    if (!isColumnLoaded(column)) return;
+    for (const auto& offset : COLUMN_NEIGHBORS)
+        if (!isColumnLoaded(column + offset))
+            return;
+
+    for (int sy = 0; sy < WORLD_HEIGHT_SECTIONS; sy++) {
+        auto it = chunks.find(glm::ivec3(column.x, sy, column.y));
+        if (it == chunks.end() || it->second.state == ChunkState::MeshReady) continue;
+        it->second.chunk->buildMesh(this);
+        it->second.state = ChunkState::MeshReady;
+    }
+}
+
+void World::rebuildLoadQueue(glm::ivec2 cameraColumn) {
     loadQueue.clear();
 
     for (int x = -LOAD_RADIUS; x <= LOAD_RADIUS; x++) {
@@ -70,102 +101,51 @@ void World::rebuildLoadQueue(const glm::ivec3& cameraChunk) {
             if (x * x + z * z > LOAD_RADIUS * LOAD_RADIUS)
                 continue;
 
-            glm::ivec3 pos(cameraChunk.x + x, 0, cameraChunk.z + z);
-            if (chunks.find(pos) == chunks.end())
-                loadQueue.push_back(pos);
+            glm::ivec2 column = cameraColumn + glm::ivec2(x, z);
+            if (!isColumnLoaded(column))
+                loadQueue.push_back(column);
         }
     }
 
+    // Farthest first, so the nearest column is popped from the back
     std::sort(loadQueue.begin(), loadQueue.end(),
-        [&cameraChunk](const glm::ivec3& a, const glm::ivec3& b) {
-            int da = (a.x - cameraChunk.x) * (a.x - cameraChunk.x)
-                   + (a.z - cameraChunk.z) * (a.z - cameraChunk.z);
-            int db = (b.x - cameraChunk.x) * (b.x - cameraChunk.x)
-                   + (b.z - cameraChunk.z) * (b.z - cameraChunk.z);
-            return da < db;
+        [&cameraColumn](const glm::ivec2& a, const glm::ivec2& b) {
+            glm::ivec2 da = a - cameraColumn, db = b - cameraColumn;
+            return da.x * da.x + da.y * da.y > db.x * db.x + db.y * db.y;
         }
     );
 }
 
 void World::processLoadQueue() {
     int loaded = 0;
-    int idx = 0;
 
-    while (idx < (int)loadQueue.size() && loaded < LOAD_PER_FRAME) {
-        glm::ivec3 pos = loadQueue[idx++];
+    while (!loadQueue.empty() && loaded < COLUMNS_PER_FRAME) {
+        glm::ivec2 column = loadQueue.back();
+        loadQueue.pop_back();
 
-        if (chunks.find(pos) != chunks.end())
+        if (isColumnLoaded(column))
             continue;
 
-        Chunk* chunk = new Chunk(pos);
-        chunk->fillTerrain(noise);
-        chunks[pos] = ChunkEntry{ chunk, ChunkState::TerrainReady };
+        loadColumn(column);
 
-        ensureMesh(pos);
-
-        // Also try to build meshes for neighbors that were waiting on this chunk
-        for (const auto& offset : NEIGHBOR_OFFSETS) {
-            glm::ivec3 neighborPos = pos + offset;
-            auto nit = chunks.find(neighborPos);
-            if (nit != chunks.end() && nit->second.state == ChunkState::TerrainReady)
-                ensureMesh(neighborPos);
-        }
+        // This column may have been the last missing neighbour of columns around it
+        tryMeshColumn(column);
+        for (const auto& offset : COLUMN_NEIGHBORS)
+            tryMeshColumn(column + offset);
 
         loaded++;
     }
-
-    if (idx > 0)
-        loadQueue.erase(loadQueue.begin(), loadQueue.begin() + idx);
 }
 
-void World::ensureMesh(const glm::ivec3& pos) {
-    auto it = chunks.find(pos);
-    if (it == chunks.end()) return;
-
-    ChunkEntry& entry = it->second;
-    if (entry.state == ChunkState::MeshReady) return;
-
-    // Check that all 4 horizontal neighbors have terrain data
-    for (const auto& offset : NEIGHBOR_OFFSETS) {
-        if (chunks.find(pos + offset) == chunks.end())
-            return;  // neighbor missing, defer mesh build
-    }
-
-    entry.chunk->buildMesh(this);
-    entry.state = ChunkState::MeshReady;
-
-    // Queue neighbor mesh rebuilds so their boundary faces update
-    for (const auto& offset : NEIGHBOR_OFFSETS) {
-        glm::ivec3 neighborPos = pos + offset;
-        auto nit = chunks.find(neighborPos);
-        if (nit != chunks.end() && nit->second.state == ChunkState::MeshReady)
-            meshRebuildQueue.push_back(neighborPos);
-    }
-}
-
-void World::processMeshRebuilds() {
-    int rebuilt = 0;
-
-    while (!meshRebuildQueue.empty() && rebuilt < REBUILD_PER_FRAME) {
-        glm::ivec3 pos = meshRebuildQueue.back();
-        meshRebuildQueue.pop_back();
-
-        auto it = chunks.find(pos);
-        if (it == chunks.end()) continue;
-        if (it->second.state != ChunkState::MeshReady) continue;
-
-        it->second.chunk->buildMesh(this);
-        rebuilt++;
-    }
-}
-
-void World::unloadDistantChunks(const glm::ivec3& cameraChunk) {
+void World::unloadDistantColumns(glm::ivec2 cameraColumn) {
     for (auto it = chunks.begin(); it != chunks.end(); ) {
-        int dx = it->first.x - cameraChunk.x;
-        int dz = it->first.z - cameraChunk.z;
+        int dx = it->first.x - cameraColumn.x;
+        int dz = it->first.z - cameraColumn.y;
 
         if (dx * dx + dz * dz > UNLOAD_RADIUS * UNLOAD_RADIUS) {
-            delete it->second.chunk;
+            // Keep the player's edits so they come back when the chunk reloads
+            if (it->second.chunk->modified)
+                editedChunks[it->first] = it->second.chunk->copyVoxels();
             it = chunks.erase(it);
         } else {
             ++it;
@@ -174,18 +154,14 @@ void World::unloadDistantChunks(const glm::ivec3& cameraChunk) {
 }
 
 void World::render(Shader& shader, const glm::mat4& view, const glm::mat4& projection) {
+    shader.setMat4("view",       view);
+    shader.setMat4("projection", projection);
+
     for (auto& [pos, entry] : chunks) {
-        if (entry.state != ChunkState::MeshReady) continue;
+        if (entry.state != ChunkState::MeshReady || !entry.chunk->hasMesh()) continue;
 
-        glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(
-            pos.x * CHUNK_SIZE,
-            pos.y * CHUNK_SIZE,
-            pos.z * CHUNK_SIZE
-        ));
-
-        shader.setMat4("model",      model);
-        shader.setMat4("view",       view);
-        shader.setMat4("projection", projection);
+        glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(pos * CHUNK_SIZE));
+        shader.setMat4("model", model);
 
         entry.chunk->render();
     }
@@ -194,33 +170,45 @@ void World::render(Shader& shader, const glm::mat4& view, const glm::mat4& proje
 Chunk* World::getChunk(glm::ivec3 chunkPos) {
     auto it = chunks.find(chunkPos);
     if (it != chunks.end())
-        return it->second.chunk;
+        return it->second.chunk.get();
     return nullptr;
 }
 
 void World::setVoxel(int worldX, int worldY, int worldZ, uint8_t type) {
-    int chunkX = (int)floor((float)worldX / CHUNK_SIZE);
-    int chunkY = (int)floor((float)worldY / CHUNK_SIZE);
-    int chunkZ = (int)floor((float)worldZ / CHUNK_SIZE);
+    if (worldY < 0 || worldY >= WORLD_HEIGHT) return;
 
-    int localX = worldX - chunkX * CHUNK_SIZE;
-    int localY = worldY - chunkY * CHUNK_SIZE;
-    int localZ = worldZ - chunkZ * CHUNK_SIZE;
-
-    glm::ivec3 chunkPos(chunkX, chunkY, chunkZ);
+    glm::ivec3 chunkPos(
+        floorDiv(worldX, CHUNK_SIZE),
+        floorDiv(worldY, CHUNK_SIZE),
+        floorDiv(worldZ, CHUNK_SIZE)
+    );
     Chunk* chunk = getChunk(chunkPos);
     if (!chunk) return;
 
-    chunk->setVoxel(localX, localY, localZ, type);
-    chunk->buildMesh(this);
+    chunk->setVoxel(floorMod(worldX, CHUNK_SIZE), floorMod(worldY, CHUNK_SIZE), floorMod(worldZ, CHUNK_SIZE), type);
+    chunk->modified = true;
 
-    // Rebuild neighbor chunk meshes if the voxel is on a chunk boundary
-    if (localX == 0)              { Chunk* n = getChunk(chunkPos + glm::ivec3(-1,0,0)); if (n) n->buildMesh(this); }
-    if (localX == CHUNK_SIZE - 1) { Chunk* n = getChunk(chunkPos + glm::ivec3( 1,0,0)); if (n) n->buildMesh(this); }
-    if (localZ == 0)              { Chunk* n = getChunk(chunkPos + glm::ivec3(0,0,-1)); if (n) n->buildMesh(this); }
-    if (localZ == CHUNK_SIZE - 1) { Chunk* n = getChunk(chunkPos + glm::ivec3(0,0, 1)); if (n) n->buildMesh(this); }
-    if (localY == 0)              { Chunk* n = getChunk(chunkPos + glm::ivec3(0,-1,0)); if (n) n->buildMesh(this); }
-    if (localY == CHUNK_SIZE - 1) { Chunk* n = getChunk(chunkPos + glm::ivec3(0, 1,0)); if (n) n->buildMesh(this); }
+    // Rebuild every chunk whose mesh depends on this voxel: meshing looks one block past a
+    // chunk's edges, so that's every chunk containing a block within 1 of it (up to 8, with diagonals).
+    glm::ivec3 affected[27];
+    int count = 0;
+    for (int dx = -1; dx <= 1; dx++)
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dz = -1; dz <= 1; dz++) {
+                glm::ivec3 pos(
+                    floorDiv(worldX + dx, CHUNK_SIZE),
+                    floorDiv(worldY + dy, CHUNK_SIZE),
+                    floorDiv(worldZ + dz, CHUNK_SIZE)
+                );
+                if (std::find(affected, affected + count, pos) == affected + count)
+                    affected[count++] = pos;
+            }
+
+    for (int i = 0; i < count; i++) {
+        auto it = chunks.find(affected[i]);
+        if (it != chunks.end() && it->second.state == ChunkState::MeshReady)
+            it->second.chunk->buildMesh(this);
+    }
 }
 
 RaycastHit World::raycast(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) {
@@ -288,15 +276,13 @@ RaycastHit World::raycast(const glm::vec3& origin, const glm::vec3& direction, f
 }
 
 uint8_t World::getVoxel(int worldX, int worldY, int worldZ) {
-    int chunkX = (int)floor((float)worldX / CHUNK_SIZE);
-    int chunkY = (int)floor((float)worldY / CHUNK_SIZE);
-    int chunkZ = (int)floor((float)worldZ / CHUNK_SIZE);
+    if (worldY < 0 || worldY >= WORLD_HEIGHT) return 0;
 
-    int localX = worldX - chunkX * CHUNK_SIZE;
-    int localY = worldY - chunkY * CHUNK_SIZE;
-    int localZ = worldZ - chunkZ * CHUNK_SIZE;
-
-    Chunk* chunk = getChunk(glm::ivec3(chunkX, chunkY, chunkZ));
+    Chunk* chunk = getChunk(glm::ivec3(
+        floorDiv(worldX, CHUNK_SIZE),
+        floorDiv(worldY, CHUNK_SIZE),
+        floorDiv(worldZ, CHUNK_SIZE)
+    ));
     if (!chunk) return 0;
-    return chunk->getVoxel(localX, localY, localZ);
+    return chunk->getVoxel(floorMod(worldX, CHUNK_SIZE), floorMod(worldY, CHUNK_SIZE), floorMod(worldZ, CHUNK_SIZE));
 }

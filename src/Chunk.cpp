@@ -41,19 +41,19 @@ static const int CORNER_SIGNS[6][4][2] = {
 };
 
 Chunk::Chunk(glm::ivec3 position)
-    : position(position), VAO(0), VBO(0), vertexCount(0)
+    : position(position)
 {
     memset(voxels, 0, sizeof(voxels));
-    glGenVertexArrays(1, &VAO);
-    glGenBuffers(1, &VBO);
 }
 
 Chunk::~Chunk() {
-    glDeleteVertexArrays(1, &VAO);
-    glDeleteBuffers(1, &VBO);
+    if (VAO) glDeleteVertexArrays(1, &VAO);
+    if (VBO) glDeleteBuffers(1, &VBO);
 }
 
-void Chunk::fillTerrain(FastNoiseLite& noise) {
+void Chunk::fillTerrain(const FastNoiseLite& noise) {
+    int baseY = position.y * CHUNK_SIZE;
+
     for (int x = 0; x < CHUNK_SIZE; x++) {
         for (int z = 0; z < CHUNK_SIZE; z++) {
             int worldX = position.x * CHUNK_SIZE + x;
@@ -63,15 +63,28 @@ void Chunk::fillTerrain(FastNoiseLite& noise) {
             int height = (int)(noiseVal * 12.0f + 16.0f);
 
             for (int y = 0; y < CHUNK_SIZE; y++) {
-                if (y < height - 3)
+                int worldY = baseY + y;
+                if (worldY < height - 3)
                     setVoxel(x, y, z, 1); // stone
-                else if (y < height - 1)
+                else if (worldY < height - 1)
                     setVoxel(x, y, z, 2); // dirt
-                else if (y < height)
+                else if (worldY < height)
                     setVoxel(x, y, z, 3); // grass
             }
         }
     }
+}
+
+std::vector<uint8_t> Chunk::copyVoxels() const {
+    return std::vector<uint8_t>(voxels, voxels + CHUNK_VOLUME);
+}
+
+void Chunk::loadVoxels(const std::vector<uint8_t>& data) {
+    if (data.size() != CHUNK_VOLUME) return;
+    memcpy(voxels, data.data(), CHUNK_VOLUME);
+    solidCount = 0;
+    for (uint8_t v : data)
+        if (v != 0) solidCount++;
 }
 
 int Chunk::indexOf(int x, int y, int z) const {
@@ -91,7 +104,10 @@ uint8_t Chunk::getVoxel(int x, int y, int z) const {
 
 void Chunk::setVoxel(int x, int y, int z, uint8_t type) {
     if (!isInBounds(x, y, z)) return;
-    voxels[indexOf(x, y, z)] = type;
+    uint8_t& voxel = voxels[indexOf(x, y, z)];
+    if (voxel == 0 && type != 0) solidCount++;
+    else if (voxel != 0 && type == 0) solidCount--;
+    voxel = type;
 }
 
 // Check if a voxel at local coords is solid, with cross-chunk support
@@ -172,6 +188,11 @@ void Chunk::addFace(std::vector<float>& vertices, float x, float y, float z,
 }
 
 void Chunk::buildMesh(World* world) {
+    if (isEmpty()) {
+        vertexCount = 0;
+        return;
+    }
+
     std::vector<float> vertices;
     for (int x = 0; x < CHUNK_SIZE; x++) {
         for (int y = 0; y < CHUNK_SIZE; y++) {
@@ -189,7 +210,8 @@ void Chunk::buildMesh(World* world) {
                         int worldX = position.x * CHUNK_SIZE + nx;
                         int worldY = position.y * CHUNK_SIZE + ny;
                         int worldZ = position.z * CHUNK_SIZE + nz;
-                        neighbour = world->getVoxel(worldX, worldY, worldZ);
+                        // Nobody can see the underside of the world, so don't mesh it
+                        neighbour = worldY < 0 ? 1 : world->getVoxel(worldX, worldY, worldZ);
                     }
                     if (neighbour == 0) {
                         int tileIndex = getTileIndex(type, face);
@@ -206,7 +228,13 @@ void Chunk::buildMesh(World* world) {
         }
     }
 
-    vertexCount = vertices.size() / 7; // 7 floats per vertex now
+    vertexCount = (int)(vertices.size() / 7); // 7 floats per vertex
+    if (vertexCount == 0) return;
+
+    if (!VAO) {
+        glGenVertexArrays(1, &VAO);
+        glGenBuffers(1, &VBO);
+    }
 
     glBindVertexArray(VAO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
