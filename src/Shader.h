@@ -7,8 +7,12 @@ class Shader {
     public:
         unsigned int ID;
 
-        Shader(const char* vertexPath, const char* fragmentPath);
+        Shader(const std::string& vertexPath, const std::string& fragmentPath);
         ~Shader();
+
+        // Owns a GL program handle: copying would delete it twice.
+        Shader(const Shader&) = delete;
+        Shader& operator=(const Shader&) = delete;
 
         void use() const;
         void setMat4(const std::string& name, const glm::mat4& mat) const;

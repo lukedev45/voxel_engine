@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include <glm/glm.hpp>
@@ -8,8 +9,8 @@
 
 struct RaycastHit {
     bool hit = false;
-    glm::ivec3 blockPos;   // world-space block coordinates of the hit block
-    glm::ivec3 normal;     // face normal (used for placement: place at blockPos + normal)
+    glm::ivec3 blockPos{0}; // world-space block coordinates of the hit block
+    glm::ivec3 normal{0};   // face normal (place at blockPos + normal); zero if the ray started inside the block
 };
 
 struct IVec3Hash {
@@ -29,21 +30,23 @@ enum class ChunkState {
 };
 
 struct ChunkEntry {
-    Chunk* chunk = nullptr;
+    std::unique_ptr<Chunk> chunk;
     ChunkState state = ChunkState::TerrainReady;
 };
 
+// The world is a grid of columns, each a stack of WORLD_HEIGHT_SECTIONS chunks.
+// Columns are always loaded and unloaded whole.
 class World {
 public:
     FastNoiseLite noise;
 
-    static constexpr int LOAD_RADIUS    = 12;
-    static constexpr int UNLOAD_RADIUS  = 14;
-    static constexpr int LOAD_PER_FRAME = 2;
-    static constexpr int REBUILD_PER_FRAME = 4;
+    static constexpr int LOAD_RADIUS           = 12; // in columns
+    static constexpr int UNLOAD_RADIUS         = 14;
+    static constexpr int COLUMNS_PER_FRAME     = 2;
+    static constexpr int WORLD_HEIGHT_SECTIONS = 8;
+    static constexpr int WORLD_HEIGHT          = WORLD_HEIGHT_SECTIONS * CHUNK_SIZE;
 
     World();
-    ~World();
 
     void update(const glm::vec3& cameraPos);
     void render(Shader& shader, const glm::mat4& view, const glm::mat4& projection);
@@ -57,14 +60,18 @@ public:
 private:
     std::unordered_map<glm::ivec3, ChunkEntry, IVec3Hash> chunks;
 
-    std::vector<glm::ivec3> loadQueue;
-    std::vector<glm::ivec3> meshRebuildQueue;
-    glm::ivec3 lastCameraChunk = glm::ivec3(INT_MAX);
+    // Voxels of player-edited chunks that have been unloaded, restored when they load again.
+    std::unordered_map<glm::ivec3, std::vector<uint8_t>, IVec3Hash> editedChunks;
 
-    glm::ivec3 worldToChunkPos(const glm::vec3& worldPos) const;
-    void rebuildLoadQueue(const glm::ivec3& cameraChunk);
+    std::vector<glm::ivec2> loadQueue; // columns waiting to load, nearest first
+    glm::ivec2 lastCameraColumn{0};
+    bool initialized = false;
+
+    glm::ivec2 worldToColumn(const glm::vec3& worldPos) const;
+    bool isColumnLoaded(glm::ivec2 column) const;
+    void loadColumn(glm::ivec2 column);
+    void tryMeshColumn(glm::ivec2 column);
+    void rebuildLoadQueue(glm::ivec2 cameraColumn);
     void processLoadQueue();
-    void ensureMesh(const glm::ivec3& pos);
-    void processMeshRebuilds();
-    void unloadDistantChunks(const glm::ivec3& cameraChunk);
+    void unloadDistantColumns(glm::ivec2 cameraColumn);
 };
